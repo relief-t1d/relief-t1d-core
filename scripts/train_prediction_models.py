@@ -315,15 +315,39 @@ def print_system_info(experiment_start_time):
         print(f"nvidia-smi not available: {e}")
 
 
-def get_git_info():
-    info = {"commit": "N/A", "branch": "N/A", "remote": "N/A"}
+def get_git_info() -> dict:
+    """
+    Returns the git state of the project code: commit, branch and uncommitted changes.
+
+    Git is queried in the project root, so the result does not depend on the working directory the script is
+    launched from. The remote URL is not stored: it may contain credentials and the commit already identifies
+    the code.
+
+    Returns:
+        dict: 'commit' and 'branch' (None if git is not available), 'dirty' (True if the working tree differs
+            from the commit, including untracked files that are not ignored; None if git is not available) and
+            'uncommitted_files' (paths relative to the project root).
+    """
+    def run_git(*args):
+        # Not stripped: in 'git status' output the leading space of a line is part of the status code
+        return subprocess.check_output(["git", *args], cwd=PROJECT_ROOT, stderr=subprocess.DEVNULL).decode()
+
     try:
-        info["commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
-        info["branch"] = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"]).decode().strip()
-        info["remote"] = subprocess.check_output(["git", "config", "--get", "remote.origin.url"]).decode().strip()
-    except Exception:
-        pass
-    return info
+        status_lines = [line for line in run_git("status", "--porcelain=v1").splitlines() if line.strip()]
+        return {
+            "commit": run_git("rev-parse", "HEAD").strip(),
+            "branch": run_git("rev-parse", "--abbrev-ref", "HEAD").strip(),
+            "dirty": bool(status_lines),
+            # Porcelain v1 lines are 'XY path' (or 'XY old -> new' for renames)
+            "uncommitted_files": [line[3:] for line in status_lines],
+        }
+    except (OSError, subprocess.CalledProcessError):
+        return {"commit": None, "branch": None, "dirty": None, "uncommitted_files": []}
+
+
+# Captured once at startup: the executed code is the one loaded when the script started, so later changes to the
+# files on disk during a long invocation must not be attributed to it.
+GIT_INFO = get_git_info()
 
 
 # ----------------------- Experiment directory helpers -----------------------
@@ -531,6 +555,7 @@ def write_run_config(output_dirs: list, run_id: str, history_len: int, ph: int, 
             "max_epoch": max_epoch,
             "early_stopping_patience": patience,
         },
+        "code": GIT_INFO,
         "environment": {
             "os": f"{platform.system()} {platform.release()}",
             "python": platform.python_version(),
@@ -634,8 +659,7 @@ def write_fold_json_and_md(exp_dir, fold_idx, fold_started_at, train_sec, train_
             "weights_path": artifact_paths["weights"], "history_csv_path": artifact_paths["history"],
             "best_epoch_json_path": artifact_paths["best_epoch"], "tensorboard_dir": artifact_paths["tensorboard"],
             "predictions_parquet_path": preds_parquet_path, "training_plot_path": artifact_paths["loss_plot"]
-        },
-        "git": get_git_info()
+        }
     }
 
     for key, val in payload["artifacts"].items():
@@ -661,6 +685,24 @@ def write_fold_json_and_md(exp_dir, fold_idx, fold_started_at, train_sec, train_
             f.write(f"- **{key.replace('_path', '').replace('_', ' ').capitalize()}**: `{val}`\n")
 
 
+def describe_git_info(git_info: dict) -> str:
+    """
+    Returns a one-line description of the git state of the code, for logs and READMEs.
+
+    Args:
+        git_info (dict): Result of `get_git_info`.
+
+    Returns:
+        str: Commit and branch, flagged when there are uncommitted changes or git is not available.
+    """
+    if git_info["commit"] is None:
+        return "git information not available"
+    description = f"commit `{git_info['commit']}` (branch `{git_info['branch']}`)"
+    if git_info["dirty"]:
+        description += f", with uncommitted changes in {len(git_info['uncommitted_files'])} file(s)"
+    return description
+
+
 # ----------------------- Main README writer -----------------------
 def write_experiment_readme(exp_dir, loss_name, algo, ph, history_len, n_folds):
     exp_name = os.path.basename(exp_dir)
@@ -672,7 +714,8 @@ def write_experiment_readme(exp_dir, loss_name, algo, ph, history_len, n_folds):
              f"- **Prediction Horizon (PH)**: `{ph}`", f"- **History Length (H)**: `{history_len}`",
              f"- **Cross-validation**: `{cross_validation}`",
              f"- **Folds trained**: `{n_folds}` of `{k_folds}`",
-             f"- **batch_size**: `{batch_size}`", f"- **patience**: `{patience}`", f"- **max_epoch**: `{max_epoch}`\n",
+             f"- **batch_size**: `{batch_size}`", f"- **patience**: `{patience}`", f"- **max_epoch**: `{max_epoch}`",
+             f"- **Code**: {describe_git_info(GIT_INFO)}\n",
              "## 📊 Quick Links\n",
              "- [TensorBoard Logs](./models/)",
              "- [Aggregated Predictions](./results/predictions/predictions.parquet)",
@@ -778,7 +821,12 @@ try:
 
                     write_run_config([EXP_DIR, CENTRAL_EXP_MODELS_DIR], GLOBAL_RUN_ID, current_historic, current_PH,
                                      current_algorithm, loss_function_name, data_file_path, dataset_generated)
-                    print(f"Run configuration saved: {RUN_CONFIG_FILE_NAME}\n")
+                    print(f"Run configuration saved: {RUN_CONFIG_FILE_NAME}")
+                    print(f"Code: {describe_git_info(GIT_INFO)}")
+                    if GIT_INFO["dirty"]:
+                        print("WARNING: the working tree has uncommitted changes, so the recorded commit does not "
+                              f"match the executed code: {GIT_INFO['uncommitted_files']}")
+                    print()
 
                     MODELS_DIR = os.path.join(EXP_DIR, "models")
                     PRED_DIR = os.path.join(EXP_DIR, "results", "predictions")
