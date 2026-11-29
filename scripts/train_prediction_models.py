@@ -140,6 +140,7 @@ import time
 import datetime
 import platform
 import json
+import hashlib
 import psutil
 import subprocess
 import pandas as pd
@@ -390,18 +391,18 @@ def model_artifact_paths(models_dir: str, plots_dir: str, fold_idx: Optional[int
     Builds the paths of the training artifacts of one model (fold model or production model).
 
     Args:
-        models_dir (str): Directory of the model artifacts (weights, best epoch, history, TensorBoard logs).
+        models_dir (str): Directory of the model artifacts (weights, checkpoint metadata, history, TensorBoard logs).
         plots_dir (str): Directory of the training plots.
         fold_idx (Optional[int]): 0-based fold index, or None for the production model.
 
     Returns:
-        dict: Paths keyed by 'weights', 'best_epoch', 'history', 'tensorboard' and 'loss_plot'.
+        dict: Paths keyed by 'weights', 'checkpoint', 'history', 'tensorboard' and 'loss_plot'.
     """
     suffix = artifact_suffix(fold_idx)
     return {
         # Keras 3 requires weights-only files to end with '.weights.h5'
         "weights": os.path.join(models_dir, f"model{suffix}.weights.h5"),
-        "best_epoch": os.path.join(models_dir, f"best_epoch{suffix}.json"),
+        "checkpoint": os.path.join(models_dir, f"checkpoint{suffix}.json"),
         "history": os.path.join(models_dir, f"history{suffix}.csv"),
         "tensorboard": os.path.join(models_dir, f"tensorboard{suffix}"),
         "loss_plot": os.path.join(plots_dir, f"loss{suffix}.pdf"),
@@ -571,12 +572,19 @@ def write_run_config(output_dirs: list, run_id: str, history_len: int, ph: int, 
 
 
 # ----------------------- Keras callbacks -----------------------
+# Criterion that selects the saved weights. Defined once so that ModelCheckpoint, EarlyStopping and the
+# checkpoint metadata (write_checkpoint_json) always refer to the same criterion.
+CHECKPOINT_MONITOR = "val_loss"
+CHECKPOINT_MODE = "min"
+
+
 def make_callbacks(artifact_paths: dict, early_stopping_patience: int):
     return [
-        keras.callbacks.ModelCheckpoint(filepath=artifact_paths["weights"], monitor='val_loss', mode='min',
-                                        save_best_only=True, save_weights_only=True, verbose=1),
-        keras.callbacks.EarlyStopping(monitor='val_loss', mode='min', patience=early_stopping_patience,
-                                      restore_best_weights=True, verbose=1),
+        keras.callbacks.ModelCheckpoint(filepath=artifact_paths["weights"], monitor=CHECKPOINT_MONITOR,
+                                        mode=CHECKPOINT_MODE, save_best_only=True, save_weights_only=True,
+                                        verbose=1),
+        keras.callbacks.EarlyStopping(monitor=CHECKPOINT_MONITOR, mode=CHECKPOINT_MODE,
+                                      patience=early_stopping_patience, restore_best_weights=True, verbose=1),
         keras.callbacks.TensorBoard(log_dir=artifact_paths["tensorboard"], histogram_freq=0, write_graph=True,
                                     write_images=False, update_freq='epoch', profile_batch=0),
         keras.callbacks.CSVLogger(filename=artifact_paths["history"], separator=',', append=False)
@@ -593,38 +601,108 @@ def train(x_train, y_train, x_val, y_val, model, history_len, artifact_paths, ea
     return hist, model
 
 
-# ----------------------- Best epoch metadata -----------------------
-def write_best_epoch_json(artifact_paths: dict, context: dict) -> None:
+# ----------------------- Checkpoint metadata -----------------------
+def file_sha256(path: str, chunk_size: int = 1 << 20) -> str:
     """
-    Writes the best-epoch metadata of a trained model, read from its CSV training history.
+    Returns the SHA-256 digest of a file, read in chunks so that the file is never fully loaded in memory.
+
+    The digest identifies the file, not the model: two trainings with identical results may produce weights
+    files with different digests (HDF5 metadata), so it is only an integrity check.
+
+    Args:
+        path (str): File to hash.
+        chunk_size (int): Number of bytes read per iteration.
+
+    Returns:
+        str: Hexadecimal SHA-256 digest (64 characters).
+    """
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(chunk_size), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_checkpoint_json(artifact_paths: dict, model_info: dict, loss_name: str) -> None:
+    """
+    Writes the metadata of the checkpoint of a trained model, read from its CSV training history: the saved
+    weights, how the epoch they come from was selected, how training ended and the metrics of that epoch.
+
+    The selected epoch is the first one with the best value of CHECKPOINT_MONITOR, which is the epoch whose
+    weights ModelCheckpoint saved (it only saves on strict improvement).
+
+    The metrics of the selected epoch are not a performance estimate:
+      - 'val': these values selected the epoch, so they are optimistically biased. The expected performance of
+        the production model is estimated by the cross-validation metrics of the experiment.
+      - 'train': running averages over the epoch (dropout active, weights changing), not values of the saved
+        weights.
+      - 'loss' is the mean of the per-batch loss values. For a loss that is not a mean of per-sample values
+        (e.g. 'RMSE') it differs from the value on the whole set; the RMSE of the set is
+        'root_mean_squared_error'.
+
+    The configuration of the experiment is in `run_config.json`, stored next to this file both in the experiment
+    directory and in the central models hub. Only the loss name is repeated here, so that 'loss' can be read
+    without it.
 
     Args:
         artifact_paths (dict): Model artifact paths returned by `model_artifact_paths`.
-        context (dict): Identification of the model within its experiment (run ID, model type and fold). The
-            configuration of the experiment is in `run_config.json`, which is stored next to this file both in
-            the experiment directory and in the central models hub.
+        model_info (dict): Identification of the model within its experiment: run ID, model type ('fold' or
+            'production') and fold (0-based, None for the production model).
+        loss_name (str): Name of the loss function, as in the configuration.
+
+    Raises:
+        KeyError: If the training history has no CHECKPOINT_MONITOR column.
+        ValueError: If CHECKPOINT_MONITOR has no valid value in any epoch (no weights were saved).
+        FileNotFoundError: If the weights file does not exist.
     """
-    try:
-        df_hist = pd.read_csv(artifact_paths["history"])
-        monitor = "val_loss" if 'val_loss' in df_hist.columns else "loss"
-        best_idx = int(df_hist[monitor].idxmin())
-        best_payload = {
-            "monitor": monitor,
-            "epoch_idx": best_idx,
-            "epoch_count": int(df_hist.shape[0]),
-            "metrics": df_hist.iloc[best_idx].to_dict(),
-            # File names only: the weights are stored next to this file (experiment directory and hub)
-            "artifacts": {
-                "weights_file": os.path.basename(artifact_paths["weights"]),
-                "history_file": os.path.basename(artifact_paths["history"])
-            },
-            "context": context,
-            "created_at": datetime.datetime.now().isoformat()
-        }
-        with open(artifact_paths["best_epoch"], "w", encoding="utf-8") as f:
-            json.dump(best_payload, f, indent=2)
-    except Exception as e:
-        print(f"WARNING: could not write {os.path.basename(artifact_paths['best_epoch'])}: {e}")
+    history_name = os.path.basename(artifact_paths["history"])
+    df_hist = pd.read_csv(artifact_paths["history"])
+    if CHECKPOINT_MONITOR not in df_hist.columns:
+        raise KeyError(f"Column '{CHECKPOINT_MONITOR}' not found in {history_name}: {list(df_hist.columns)}")
+    monitor_values = df_hist[CHECKPOINT_MONITOR]
+    if monitor_values.isna().all():
+        raise ValueError(f"'{CHECKPOINT_MONITOR}' has no valid value in {history_name}: no weights were saved.")
+
+    weights_path = artifact_paths["weights"]
+    if not os.path.exists(weights_path):
+        raise FileNotFoundError(f"Weights file not found: {os.path.basename(weights_path)}")
+
+    # idxmin/idxmax return the first occurrence of the best value, as ModelCheckpoint keeps the first one
+    best_row = monitor_values.idxmin() if CHECKPOINT_MODE == "min" else monitor_values.idxmax()
+    best = df_hist.loc[best_row]
+    epochs_run = int(df_hist.shape[0])
+
+    payload = {
+        "model": model_info,
+        "weights": {
+            "file_name": os.path.basename(weights_path),
+            "sha256": file_sha256(weights_path),
+        },
+        "selection": {
+            "monitor": CHECKPOINT_MONITOR,
+            "mode": CHECKPOINT_MODE,
+            "loss_function": loss_name,
+            # 0-based, as the 'epoch' column of the training history (Keras console logs count from 1)
+            "best_epoch": int(best["epoch"]),
+            "best_value": float(best[CHECKPOINT_MONITOR]),
+        },
+        "training": {
+            "epochs_run": epochs_run,
+            # False when training reached max_epoch: the model may not have converged
+            "stopped_early": epochs_run < max_epoch,
+            # File name only. The training history is not copied to the central models hub, so this reference
+            # only resolves in the experiment directory.
+            "history_file_name": history_name,
+        },
+        "metrics_at_best_epoch": {
+            "train": {col: float(best[col]) for col in df_hist.columns
+                      if col != "epoch" and not col.startswith("val_")},
+            "val": {col[len("val_"):]: float(best[col]) for col in df_hist.columns if col.startswith("val_")},
+        },
+        "created_at": datetime.datetime.now().isoformat(),
+    }
+    with open(artifact_paths["checkpoint"], "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
 
 
 # ----------------------- Per-fold JSON/MD writers -----------------------
@@ -657,7 +735,7 @@ def write_fold_json_and_md(exp_dir, fold_idx, fold_started_at, train_sec, train_
                    "predict_seconds": round(pred_sec, 3), "predict_elapsed": str(pred_hms)},
         "artifacts": {
             "weights_path": artifact_paths["weights"], "history_csv_path": artifact_paths["history"],
-            "best_epoch_json_path": artifact_paths["best_epoch"], "tensorboard_dir": artifact_paths["tensorboard"],
+            "checkpoint_json_path": artifact_paths["checkpoint"], "tensorboard_dir": artifact_paths["tensorboard"],
             "predictions_parquet_path": preds_parquet_path, "training_plot_path": artifact_paths["loss_plot"]
         }
     }
@@ -731,7 +809,7 @@ def write_experiment_readme(exp_dir, loss_name, algo, ph, history_len, n_folds):
              "\n## 🚀 Production Model (Deployment-Ready)\n",
              "This model is trained on a dedicated dataset split guaranteeing zero data leakage.\n",
              "- **Weights (.h5)**: `models/model.weights.h5`\n",
-             "- **Best Epoch Metadata**: `models/best_epoch.json`\n",
+             "- **Checkpoint Metadata**: `models/checkpoint.json`\n",
              "- **Training History**: `models/history.csv`\n",
              "- **Training Curve**: `plots/training/loss.pdf`\n",
              "---\n", f"\n## 📂 Fold Details ({n_folds} folds)\n"]
@@ -741,7 +819,7 @@ def write_experiment_readme(exp_dir, loss_name, algo, ph, history_len, n_folds):
         lines.extend(
             [f"### Fold {fold_idx}\n", f"- **Weights**: `models/model{s}.weights.h5`",
              f"- **History**: `models/history{s}.csv`",
-             f"- **Best Epoch**: `models/best_epoch{s}.json`",
+             f"- **Checkpoint**: `models/checkpoint{s}.json`",
              f"- **Predictions**: `results/predictions/predictions{s}.parquet`",
              f"- **Detailed Summary**: `readmes/readme{s}.md`\n"])
     with open(os.path.join(exp_dir, "README.md"), "w", encoding="utf-8") as f:
@@ -931,9 +1009,9 @@ try:
 
                         get_train_plots_loss(hist, fold_paths["loss_plot"])
 
-                        write_best_epoch_json(fold_paths, context={
+                        write_checkpoint_json(fold_paths, model_info={
                             "run_id": GLOBAL_RUN_ID, "model_type": "fold", "fold": fold_idx
-                        })
+                        }, loss_name=loss_function_name)
 
                         write_fold_json_and_md(
                             EXP_DIR, fold_idx, fold_started_at, train_time, datetime.timedelta(seconds=train_time),
@@ -941,12 +1019,12 @@ try:
                             artifact_paths=fold_paths, preds_parquet_path=preds_path, data_counts=data_counts
                         )
 
-                        # Duplicate weights and best epoch metadata to the models repository
+                        # Duplicate weights and checkpoint metadata to the models repository
                         try:
                             if os.path.exists(fold_paths["weights"]):
                                 shutil.copy(fold_paths["weights"], CENTRAL_EXP_MODELS_DIR)
-                            if os.path.exists(fold_paths["best_epoch"]):
-                                shutil.copy(fold_paths["best_epoch"], CENTRAL_EXP_MODELS_DIR)
+                            if os.path.exists(fold_paths["checkpoint"]):
+                                shutil.copy(fold_paths["checkpoint"], CENTRAL_EXP_MODELS_DIR)
                             print(
                                 f"Successfully copied fold {fold_idx} model artifacts to the central models hub")
                         except Exception as e:
@@ -1003,17 +1081,17 @@ try:
                     # 4. Save training plots
                     get_train_plots_loss(prod_hist, prod_paths["loss_plot"])
 
-                    # 5. Extract best epoch metrics and save metadata
-                    write_best_epoch_json(prod_paths, context={
+                    # 5. Save the checkpoint metadata
+                    write_checkpoint_json(prod_paths, model_info={
                         "run_id": GLOBAL_RUN_ID, "model_type": "production", "fold": None
-                    })
+                    }, loss_name=loss_function_name)
 
                     # 6. Copy production artifacts to the central model hub
                     try:
                         if os.path.exists(prod_paths["weights"]):
                             shutil.copy(prod_paths["weights"], CENTRAL_EXP_MODELS_DIR)
-                        if os.path.exists(prod_paths["best_epoch"]):
-                            shutil.copy(prod_paths["best_epoch"], CENTRAL_EXP_MODELS_DIR)
+                        if os.path.exists(prod_paths["checkpoint"]):
+                            shutil.copy(prod_paths["checkpoint"], CENTRAL_EXP_MODELS_DIR)
                         print(
                             f"Successfully copied PRODUCTION model artifacts to the central models hub")
                     except Exception as e:
