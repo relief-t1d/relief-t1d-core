@@ -10,11 +10,13 @@ dataset:
   glucose_column: "15min" # Timestamp column of the source data (regular 15-minute grid)
   id_column: "patient_id"
 
-hyperparameters:
-  history_lengths: [2, 8, 16] # Options: [2, 4, 8, 12, 16, 20, ...]
-  horizons: [3, 8, 9, 10] # Options: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ...]
-  # Alternative to history_lengths (H proportional to PH):
-  # history_multipliers: [1, 2] # H = round(PH * multiplier)
+# (H, PH) combinations: one dataset per pair, generated in the order written.
+windows:
+  # Syntax: [[H, PH], [H, PH], ...] with square brackets (parentheses are read as text). H (history length)
+  # and PH (prediction horizon) are integers >= 1, in steps of the sampling grid (15 min).
+  # Example: [8, 4] -> 8 past values (2 h) to predict the value 4 steps (1 h) after the last one.
+  # Duplicated pairs are rejected.
+  history_horizon_pairs: [[8, 4], [16, 4], [8, 2]]
 
 folds:
   k_folds: 5

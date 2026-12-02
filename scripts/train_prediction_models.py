@@ -49,30 +49,6 @@ def parse_arguments():
     )
     return parser.parse_args()
 
-def get_experiment_pairs(hyperparams_config):
-    """
-    Extract (history_length, horizon) pairs. Supports both proportional history
-    multipliers (e.g., [0.25, 0.5, 1.0]) and explicit history length lists.
-    """
-    pairs = []
-
-    if 'history_multipliers' in hyperparams_config:
-        multipliers = hyperparams_config['history_multipliers']
-        for ph in hyperparams_config['horizons']:
-            calculated_h = sorted(list(set(
-                max(1, int(round(ph * m))) for m in multipliers
-            )))
-            for h in calculated_h:
-                pairs.append((h, ph))
-    elif 'history_lengths' in hyperparams_config:
-        for h in hyperparams_config['history_lengths']:
-            for ph in hyperparams_config['horizons']:
-                pairs.append((h, ph))
-    else:
-        raise KeyError("Experiment section must contain either 'history_multipliers' or 'history_lengths'.")
-
-    return pairs
-
 # Identifiers taken from the configuration become fields of the experiment directory name, where '_'
 # separates fields. Inside an identifier only letters, digits, '.' and '-' are allowed (e.g. 'REPLACE-BG-v1.0').
 IDENTIFIER_PATTERN = re.compile(r"[A-Za-z0-9.-]+")
@@ -154,6 +130,7 @@ from src.models.losses import *
 from src.models.architectures import get_compiled_model
 from src.evaluation.metrics import test_by_range, get_train_plots_loss, fold_results_aggregation
 from src.preprocessing.dataset_builder import build_single_dataset
+from src.config import parse_history_horizon_pairs, describe_history_horizon_pairs
 
 # ---------------------------------------------------------
 # 5. CONFIGURATION VARIABLES INJECTION
@@ -198,8 +175,8 @@ validate_identifiers(loss_function_name_list, "experiment.loss_functions")
 #   - No cross-validation (hold-out): only fold0 of the same k-fold dataset.
 n_folds_to_train = k_folds if do_cross_validation else 1
 
-# Dynamically derive (history_length, horizon) experiment pairs
-experiment_pairs = get_experiment_pairs(config['experiment'])
+# (history_length, horizon) pairs, validated before any dataset generation or training
+experiment_pairs = parse_history_horizon_pairs(config)
 
 # Extracting training hyperparameters
 batch_size = config['training_hyperparameters']['batch_size']
@@ -830,6 +807,7 @@ try:
     sys.stdout = Tee(original_stdout)
     print("Starting script execution...")
     print(f"Evaluation mode: {cross_validation} | Folds to train: {n_folds_to_train} of {k_folds}")
+    print(describe_history_horizon_pairs(experiment_pairs))
 
     # Unified iteration over (history, horizon) pairs
     for current_historic, current_PH in experiment_pairs:

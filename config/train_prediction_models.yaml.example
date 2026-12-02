@@ -11,6 +11,15 @@ dataset:
   glucose_column: "15min" # Timestamp column of the source data (regular 15-minute grid)
   id_column: "patient_id"
 
+# (H, PH) combinations (same structure as generate_prediction_windows.yaml): one experiment per pair, algorithm
+# and loss function, run in the order written. The dataset of a pair is generated on-the-fly if it is missing.
+windows:
+  # Syntax: [[H, PH], [H, PH], ...] with square brackets (parentheses are read as text). H (history length)
+  # and PH (prediction horizon) are integers >= 1, in steps of the sampling grid (15 min).
+  # Example: [8, 4] -> 8 past values (2 h) to predict the value 4 steps (1 h) after the last one.
+  # Duplicated pairs are rejected.
+  history_horizon_pairs: [[8, 6], [12, 6], [16, 8]]
+
 # Fold generation parameters. Keep them identical to generate_prediction_windows.yaml
 # so that datasets generated on-the-fly are the same as those generated in batch.
 folds:
@@ -24,10 +33,6 @@ experiment:
   # Algorithm and loss names are fields of the experiment directory name (letters, digits, '.' and '-' only)
   algorithms: ["Linear", "LSTM"] # Options: ["Linear", "LSTM", "CNN"]
   loss_functions: ["RMSE", "cSigP01", "cSigP06"] # Options: ["RMSE", "cSigP01", "cSigP06", "gMSE", "gMAD", "cSigMSEP01", "cSigMSEP06"]
-  history_lengths: [8, 12, 16] # Options: [2, 4, 8, 12, 16, 20, ...]
-  horizons: [6, 7, 8, 9] # Options: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ...]
-  # Alternative to history_lengths (H proportional to PH):
-  # history_multipliers: [1, 2] # H = round(PH * multiplier)
 
 training_hyperparameters:
   batch_size: 4096

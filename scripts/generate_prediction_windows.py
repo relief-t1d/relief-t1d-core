@@ -3,7 +3,7 @@
 RELIEF-T1D: Temporal Windows and Folds Generation Pipeline
 
 This script reads the source blood glucose dataset (already filtered upstream), generates sliding temporal windows
-based on specified history multipliers or history lengths and prediction horizons,
+for each (history length, prediction horizon) pair listed in the configuration ('windows.history_horizon_pairs'),
 and splits patients into balanced k-fold cross-validation sets.
 
 All configuration parameters and input/output paths are governed by an external
@@ -34,6 +34,7 @@ DEFAULT_CONFIG = PROJECT_ROOT / "config" / "generate_prediction_windows.yaml"
 # ---------------------------------------------------------
 # 2. IMPORTS FROM INTERNAL MODULAR LIBRARY (src/)
 # ---------------------------------------------------------
+from src.config import parse_history_horizon_pairs, format_history_horizon_pair, describe_history_horizon_pairs
 from src.preprocessing.dataset_builder import build_single_dataset
 
 
@@ -64,35 +65,6 @@ def parse_arguments():
     return parser.parse_args()
 
 
-def get_experiment_pairs(hyperparams_config):
-    """
-    Extract (history_length, horizon) pairs. Supports both proportional history
-    multipliers (e.g., [0.25, 0.5, 1.0]) and explicit history length lists.
-    """
-    pairs = []
-
-    # Proportional mode: dynamic multipliers relative to prediction horizon
-    if 'history_multipliers' in hyperparams_config:
-        multipliers = hyperparams_config['history_multipliers']
-        for ph in hyperparams_config['horizons']:
-            # Calculate H, enforce minimum of 1, round to integer, and deduplicate
-            calculated_h = sorted(list(set(
-                max(1, int(round(ph * m))) for m in multipliers
-            )))
-            for h in calculated_h:
-                pairs.append((h, ph))
-
-    # Traditional mode: static history length list
-    elif 'history_lengths' in hyperparams_config:
-        for h in hyperparams_config['history_lengths']:
-            for ph in hyperparams_config['horizons']:
-                pairs.append((h, ph))
-    else:
-        raise KeyError("Hyperparameters section must contain either 'history_multipliers' or 'history_lengths'.")
-
-    return pairs
-
-
 # ==========================================
 # MAIN PIPELINE
 # ==========================================
@@ -108,8 +80,8 @@ def main(config_path):
     glucose_column_name = config['dataset']['glucose_column']
     id_column_name = config['dataset']['id_column']
 
-    # Dynamically derive (history_length, horizon) experiment pairs
-    experiment_pairs = get_experiment_pairs(config['hyperparameters'])
+    # (history_length, horizon) pairs, validated before any output directory or log file is created
+    experiment_pairs = parse_history_horizon_pairs(config)
 
     k_folds = config['folds']['k_folds']
     random_seed = config['folds']['random_seed']
@@ -139,6 +111,7 @@ def main(config_path):
         print(f"Reading configuration from: {config_path}")
         print(f"Execution output will be logged to: {log_filename}")
         print(f"--- Starting data generation pipeline for {dataset_name} ---")
+        print(describe_history_horizon_pairs(experiment_pairs))
 
         # --- Automatically create subdirectories ---
         path_pure_windows = os.path.join(base_output_dir, 'windows/')
@@ -147,10 +120,10 @@ def main(config_path):
         os.makedirs(path_pure_windows, exist_ok=True)
         os.makedirs(path_folds, exist_ok=True)
 
-        # 2.1 Iterate over dynamic experiment pairs (H, PH)
+        # 2.1 Iterate over the (H, PH) pairs in configuration order
         for current_historic, current_horizon in experiment_pairs:
             print("\n====================================================================")
-            print(f" 🕒 RUNNING COMBINATION: H={current_historic} steps ({current_historic * 15} mins) | PH={current_horizon}")
+            print(f" 🕒 RUNNING COMBINATION: {format_history_horizon_pair(current_historic, current_horizon)}")
             print("====================================================================")
 
             # Delegate end-to-end processing to the Dataset Builder
