@@ -295,7 +295,9 @@ def test_by_range(df_result_vector: pd.DataFrame,
 
     Returns:
         tuple[DataFrame, DataFrame, DataFrame]: Performance by range (zone percentages and error metrics),
-            CEG zone counts by range, and prediction limits by range.
+            CEG zone counts by range, and prediction limits by range. A range without windows keeps its row:
+            its zone percentages, error metrics and prediction minimum and maximum are NaN (undefined), and its
+            counts are 0.
     """
 
     # Blood glucose levels ranges segmentation
@@ -315,13 +317,14 @@ def test_by_range(df_result_vector: pd.DataFrame,
     for name, df_sub in ranges_dict.items():
         if verbose: print(f'------- Zone: {name} -------')
 
-        # SAFEGUARD: Prevent a division-by-zero error if the range is empty
+        # An empty range keeps its row, so that every table has the same ranges. Counts are 0, but percentages and
+        # error metrics are undefined (NaN): a 0 would be averaged as a real value by fold_results_aggregation.
         if df_sub.empty:
             if verbose: print(f"Warning: no data available for range {name}. Skipping...")
-            # Fill with zeros or NaNs to keep the CSV structure consistent across ranges
             df_zones_values.loc[len(df_zones_values)] = {'Range': name, 'A': 0, 'B': 0, 'C': 0, 'D': 0, 'E': 0}
-            df_metrics_summary.loc[len(df_metrics_summary)] = {'Range': name, 'A': 0, 'B': 0, 'C': 0, 'D': 0, 'E': 0,
-                                                               'A + B': 0, 'RMSE': np.nan, 'MSE': np.nan, 'MAE': np.nan,
+            df_metrics_summary.loc[len(df_metrics_summary)] = {'Range': name, 'A': np.nan, 'B': np.nan, 'C': np.nan,
+                                                               'D': np.nan, 'E': np.nan, 'A + B': np.nan,
+                                                               'RMSE': np.nan, 'MSE': np.nan, 'MAE': np.nan,
                                                                'MARD': np.nan}
             df_limits.loc[len(df_limits)] = {'Range': name, 'Minimum value': np.nan, 'Number values below limit': 0,
                                              'Maximum value': np.nan, 'Number values above limit': 0}
@@ -415,10 +418,19 @@ def get_train_plots_MSE(hist, output_path):
 
 def fold_results_aggregation(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    This function takes a DataFrame with results from multiple folds and aggregates the results by calculating mean and
-    standard deviation by 'Range'.
-    :param df: dataframe with results from multiple folds
-    :return: two DataFrames: one with flat structure (suitable for CSV) and another formatted for reports
+    Aggregates the per-fold results of each glycaemic range into the mean and standard deviation across folds.
+
+    NaN values are skipped, so each statistic of a range is computed over the folds in which the range has
+    windows (see `test_by_range`). The standard deviation is NaN when only one fold has a value, and both
+    statistics are NaN when no fold has one. The number of windows of each range and fold is in the CEG zone
+    counts table.
+
+    Args:
+        df (pd.DataFrame): Results of several folds, one row per range and fold, with a 'Range' column.
+
+    Returns:
+        tuple[pd.DataFrame, pd.DataFrame]: Flat table with '<column>_Mean' and '<column>_Std' columns (for
+            analysis), and the same statistics as "mean ± std" text (for reports).
     """
 
     logical_order = ['ENTIRE', 'TBR_2', 'TBR_1', 'TIR', 'TAR_1', 'TAR_2']
