@@ -30,7 +30,8 @@ def clarke_error_grid_as_heatmap(ref_values,
         ref_values: Reference glucose values (mg/dL).
         pred_values: Predicted glucose values (mg/dL).
         figure_name (str): File name of the figure without extension (e.g., 'ceg'). Only used if `show_plot` is
-            True; the figure is saved as `<plot_dir>/<figure_name>.{png,pdf,svgz}`.
+            True; the figure is saved as `<plot_dir>/<figure_name>.png` and `<plot_dir>/<figure_name>.pdf`, both
+            at 900 dpi. In the PDF the heatmap is embedded as an image, while axes, zone lines and text are vector.
         plot_dir (str): Directory where the figure is saved.
         vmin_manual: Optional lower bound of the shared logarithmic color scale.
         vmax_manual: Optional upper bound of the shared logarithmic color scale.
@@ -128,10 +129,13 @@ def clarke_error_grid_as_heatmap(ref_values,
             (ref_values > 250, LinearSegmentedColormap.from_list("c_tar2", ["#ffffff", "orange", "#8B4513"]))
         ]
 
+        # The heatmap is rasterized in vector outputs: as vector graphics every non-empty 1 mg/dL bin would be
+        # stored as a polygon (files of tens of MB, slow to open), and at 900 dpi each bin already spans several
+        # pixels, so the image keeps all the detail of the histogram.
         for mask, cmap in ranges:
             if np.any(mask):
                 ax.hist2d(ref_values[mask], pred_values[mask], bins=my_bins, range=my_range, cmap=cmap, cmin=1,
-                          norm=global_norm, zorder=2)
+                          norm=global_norm, zorder=2, rasterized=True)
 
         # Legend Color Bar Setup
         divider = make_axes_locatable(ax)
@@ -189,7 +193,6 @@ def clarke_error_grid_as_heatmap(ref_values,
         base = os.path.join(plot_dir, figure_name)
         plt.savefig(base + '.png', dpi=900, bbox_inches='tight')
         plt.savefig(base + '.pdf', dpi=900, bbox_inches='tight')
-        plt.savefig(base + '.svgz')  # This will save the SVG in a compressed format, which is more efficient for large files.
 
         plt.close('all')
         if verbose:
