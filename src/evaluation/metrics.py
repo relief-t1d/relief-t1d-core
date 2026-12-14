@@ -1,8 +1,17 @@
+"""
+Evaluation metrics and figures: Clarke Error Grid (CEG) zones and error metrics by glycaemic range, aggregation of
+the results of several folds, and training curves.
+
+CEG figures of saved predictions, and the empty grid, are produced with `scripts/plot_clarke_error_grid.py`.
+"""
+
 from sklearn.metrics import mean_squared_error, mean_absolute_error, mean_absolute_percentage_error
-from tensorflow import keras
 import pandas as pd
 from pandas import DataFrame
+import gzip
+import io
 import os
+from typing import Optional, Sequence, TYPE_CHECKING
 import matplotlib as mpl
 from matplotlib.colors import LogNorm, LinearSegmentedColormap
 from mpl_toolkits.axes_grid1 import make_axes_locatable
@@ -10,7 +19,128 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import MultipleLocator
 
+if TYPE_CHECKING:
+    # Only used in type hints: computing metrics and plotting do not need TensorFlow
+    from tensorflow import keras
+
 mpl.rcParams['svg.fonttype'] = 'none'
+
+# Formats in which a CEG figure can be saved, and the ones saved by default (those of the training pipeline)
+CEG_FIGURE_FORMATS = ('png', 'pdf', 'svg', 'svgz')
+DEFAULT_CEG_FIGURE_FORMATS = ('png', 'pdf')
+# Resolution of the PNG and of the heatmap image embedded in vector formats
+CEG_FIGURE_DPI = 900
+
+# Metadata key that holds a free-text description in each format
+_DESCRIPTION_METADATA_KEY = {'png': 'Description', 'pdf': 'Subject', 'svg': 'Description', 'svgz': 'Description'}
+
+
+def _validate_figure_formats(formats: Sequence[str]) -> tuple:
+    """
+    Checks the requested CEG figure formats.
+
+    Args:
+        formats (Sequence[str]): File formats (extensions without the dot).
+
+    Returns:
+        tuple: The formats, without duplicates and in the given order.
+
+    Raises:
+        ValueError: If no format is given or a format is not in CEG_FIGURE_FORMATS.
+    """
+    formats = tuple(dict.fromkeys(formats))
+    invalid = [fmt for fmt in formats if fmt not in CEG_FIGURE_FORMATS]
+    if not formats or invalid:
+        raise ValueError(f"Invalid CEG figure formats: {list(formats)}. Allowed: {list(CEG_FIGURE_FORMATS)}.")
+    return formats
+
+
+def _add_colour_bar_axes(ax):
+    """
+    Adds the axes of the colour bar at the right of the CEG axes.
+
+    Args:
+        ax: Axes of the CEG.
+
+    Returns:
+        Axes of the colour bar.
+    """
+    divider = make_axes_locatable(ax)
+    return divider.append_axes("right", size="5%", pad=0.2)
+
+
+def _draw_zone_grid(ax) -> None:
+    """
+    Draws the CEG zone boundaries and labels and formats the axes (0-500 mg/dL on both axes, equal aspect).
+
+    Args:
+        ax: Axes of the CEG.
+    """
+    # Grid lines (A, B, C, D, E)
+    lp = {'c': 'black', 'linewidth': 0.8, 'zorder': 10, 'alpha': 0.5}
+    ax.plot([0, 500], [0, 500], ':', **lp)
+
+    ax.plot([0, 175 / 3], [70, 70], '-', **lp)
+    ax.plot([175 / 3, 500 / 1.2], [70, 500], '-', **lp)
+
+    ax.plot([70, 70], [84, 500], '-', **lp)
+
+    ax.plot([0, 70], [180, 180], '-', **lp)
+    ax.plot([70, 390], [180, 500], '-', **lp)
+    ax.plot([70, 70], [0, 56], '-', **lp)
+
+    ax.plot([70, 500], [56, 400], '-', **lp)
+
+    ax.plot([180, 180], [0, 70], '-', **lp)
+    ax.plot([180, 500], [70, 70], '-', **lp)
+    ax.plot([240, 240], [70, 180], '-', **lp)
+    ax.plot([240, 500], [180, 180], '-', **lp)
+    ax.plot([130, 180], [0, 70], '-', **lp)
+
+    zones_ceg = [(380, 440, "A"), (440, 380, "A"), (170, 100, "B"), (100, 170, "B"),
+                 (150, 400, "C"), (155, 15, "C"), (30, 120, "D"), (370, 120, "D"), (30, 340, "E"), (370, 15, "E")]
+    for x, y, txt in zones_ceg:
+        ax.text(x, y, txt, fontsize=12, fontweight='bold', color='black', alpha=0.6, zorder=11)
+
+    ax.set_xlabel("Reference Concentration (mg/dl)")
+    ax.set_ylabel("Prediction Concentration (mg/dl)")
+    ax.set_xticks(np.arange(0, 551, 50))
+    ax.set_yticks(np.arange(0, 551, 50))
+    ax.xaxis.set_minor_locator(MultipleLocator(10))
+    ax.yaxis.set_minor_locator(MultipleLocator(10))
+    ax.set_xlim([-1, 501])
+    ax.set_ylim([-1, 500])
+    ax.set_aspect('equal')
+
+
+def _save_figure(base_path: str, formats: Sequence[str], description: Optional[str] = None) -> list:
+    """
+    Saves the current figure in each format, at CEG_FIGURE_DPI, and closes it.
+
+    Args:
+        base_path (str): Output path without extension.
+        formats (Sequence[str]): Validated file formats (see _validate_figure_formats).
+        description (Optional[str]): Text stored in the metadata of each file (e.g. how the figure was generated).
+
+    Returns:
+        list: Paths of the saved files.
+    """
+    saved_paths = []
+    for fmt in formats:
+        path = f"{base_path}.{fmt}"
+        metadata = {_DESCRIPTION_METADATA_KEY[fmt]: description} if description else None
+        if fmt == 'svgz':
+            # Matplotlib's own SVGZ writer misplaces and shrinks rasterized artists when bbox_inches='tight',
+            # so the figure is written as SVG and compressed here (an SVGZ file is a gzip-compressed SVG).
+            buffer = io.BytesIO()
+            plt.savefig(buffer, format='svg', dpi=CEG_FIGURE_DPI, bbox_inches='tight', metadata=metadata)
+            with gzip.open(path, 'wb') as fh:
+                fh.write(buffer.getvalue())
+        else:
+            plt.savefig(path, dpi=CEG_FIGURE_DPI, bbox_inches='tight', metadata=metadata)
+        saved_paths.append(path)
+    plt.close('all')
+    return saved_paths
 
 
 def clarke_error_grid_as_heatmap(ref_values,
@@ -22,7 +152,10 @@ def clarke_error_grid_as_heatmap(ref_values,
                                  show_plot=False,
                                  minimum_sensor_reading=40,
                                  maximum_sensor_reading=500,
-                                 verbose=False):
+                                 verbose=False,
+                                 formats: Sequence[str] = DEFAULT_CEG_FIGURE_FORMATS,
+                                 rasterize_heatmap: bool = True,
+                                 figure_description: Optional[str] = None):
     """
     Classifies predictions into Clarke Error Grid (CEG) zones and optionally plots the grid as a heatmap.
 
@@ -30,8 +163,7 @@ def clarke_error_grid_as_heatmap(ref_values,
         ref_values: Reference glucose values (mg/dL).
         pred_values: Predicted glucose values (mg/dL).
         figure_name (str): File name of the figure without extension (e.g., 'ceg'). Only used if `show_plot` is
-            True; the figure is saved as `<plot_dir>/<figure_name>.png` and `<plot_dir>/<figure_name>.pdf`, both
-            at 900 dpi. In the PDF the heatmap is embedded as an image, while axes, zone lines and text are vector.
+            True; the figure is saved as `<plot_dir>/<figure_name>.<format>` for each of `formats`.
         plot_dir (str): Directory where the figure is saved.
         vmin_manual: Optional lower bound of the shared logarithmic color scale.
         vmax_manual: Optional upper bound of the shared logarithmic color scale.
@@ -39,11 +171,22 @@ def clarke_error_grid_as_heatmap(ref_values,
         minimum_sensor_reading: Lower sensor limit used to count out-of-range predictions.
         maximum_sensor_reading: Upper sensor limit used to count out-of-range predictions.
         verbose (bool): If True, prints boundary warnings.
+        formats (Sequence[str]): Formats of the figure, among CEG_FIGURE_FORMATS. Defaults to PNG and PDF.
+        rasterize_heatmap (bool): If True, the heatmap is embedded as an image (at CEG_FIGURE_DPI) in vector
+            formats, while axes, zone lines and text stay vector. If False, every non-empty bin is stored as a
+            polygon: files of tens of MB, without more detail. Does not affect the PNG.
+        figure_description (Optional[str]): Text stored in the metadata of the figure files.
 
     Returns:
         tuple: Number of points per zone [A, B, C, D, E] and out-of-range prediction values
             [min prediction, count below limit, max prediction, count above limit].
+
+    Raises:
+        ValueError: If `show_plot` is True and a format is not in CEG_FIGURE_FORMATS.
     """
+    if show_plot:
+        formats = _validate_figure_formats(formats)
+
     if not os.path.exists(plot_dir):
         os.makedirs(plot_dir)
 
@@ -129,17 +272,16 @@ def clarke_error_grid_as_heatmap(ref_values,
             (ref_values > 250, LinearSegmentedColormap.from_list("c_tar2", ["#ffffff", "orange", "#8B4513"]))
         ]
 
-        # The heatmap is rasterized in vector outputs: as vector graphics every non-empty 1 mg/dL bin would be
-        # stored as a polygon (files of tens of MB, slow to open), and at 900 dpi each bin already spans several
-        # pixels, so the image keeps all the detail of the histogram.
+        # The heatmap is rasterized in vector outputs by default: as vector graphics every non-empty 1 mg/dL bin
+        # would be stored as a polygon (files of tens of MB, slow to open), and at 900 dpi each bin already spans
+        # several pixels, so the image keeps all the detail of the histogram.
         for mask, cmap in ranges:
             if np.any(mask):
                 ax.hist2d(ref_values[mask], pred_values[mask], bins=my_bins, range=my_range, cmap=cmap, cmin=1,
-                          norm=global_norm, zorder=2, rasterized=True)
+                          norm=global_norm, zorder=2, rasterized=rasterize_heatmap)
 
         # Legend Color Bar Setup
-        divider = make_axes_locatable(ax)
-        cax = divider.append_axes("right", size="5%", pad=0.2)
+        cax = _add_colour_bar_axes(ax)
         n_steps = 200
         Y_bounds = np.logspace(np.log10(vmin_global), np.log10(vmax_global), n_steps + 1)
         Z_slice = np.logspace(np.log10(vmin_global), np.log10(vmax_global), n_steps).reshape(-1, 1)
@@ -154,49 +296,11 @@ def clarke_error_grid_as_heatmap(ref_values,
         cax.yaxis.tick_right()
         cax.set_xticks([]) # No labels on the x-axis of the legend
 
-        # Grid lines (A, B, C, D, E)
-        lp = {'c': 'black', 'linewidth': 0.8, 'zorder': 10, 'alpha': 0.5}
-        ax.plot([0, 500], [0, 500], ':', **lp)
+        _draw_zone_grid(ax)
 
-        ax.plot([0, 175 / 3], [70, 70], '-', **lp)
-        ax.plot([175 / 3, 500 / 1.2], [70, 500], '-', **lp)
-
-        ax.plot([70, 70], [84, 500], '-', **lp)
-
-        ax.plot([0, 70], [180, 180], '-', **lp)
-        ax.plot([70, 390], [180, 500], '-', **lp)
-        ax.plot([70, 70], [0, 56], '-', **lp)
-
-        ax.plot([70, 500], [56, 400], '-', **lp)
-
-        ax.plot([180, 180], [0, 70], '-', **lp)
-        ax.plot([180, 500], [70, 70], '-', **lp)
-        ax.plot([240, 240], [70, 180], '-', **lp)
-        ax.plot([240, 500], [180, 180], '-', **lp)
-        ax.plot([130, 180], [0, 70], '-', **lp)
-
-        zones_ceg = [(380, 440, "A"), (440, 380, "A"), (170, 100, "B"), (100, 170, "B"),
-                     (150, 400, "C"), (155, 15, "C"), (30, 120, "D"), (370, 120, "D"), (30, 340, "E"), (370, 15, "E")]
-        for x, y, txt in zones_ceg:
-            ax.text(x, y, txt, fontsize=12, fontweight='bold', color='black', alpha=0.6, zorder=11)
-
-        ax.set_xlabel("Reference Concentration (mg/dl)")
-        ax.set_ylabel("Prediction Concentration (mg/dl)")
-        ax.set_xticks(np.arange(0, 551, 50))
-        ax.set_yticks(np.arange(0, 551, 50))
-        ax.xaxis.set_minor_locator(MultipleLocator(10))
-        ax.yaxis.set_minor_locator(MultipleLocator(10))
-        ax.set_xlim([-1, 501]);
-        ax.set_ylim([-1, 500]);
-        ax.set_aspect('equal')
-
-        base = os.path.join(plot_dir, figure_name)
-        plt.savefig(base + '.png', dpi=900, bbox_inches='tight')
-        plt.savefig(base + '.pdf', dpi=900, bbox_inches='tight')
-
-        plt.close('all')
+        saved_paths = _save_figure(os.path.join(plot_dir, figure_name), formats, figure_description)
         if verbose:
-            print(f"Saved: {base}")
+            print(f"Saved: {saved_paths}")
 
     # ---------------------------------------------------------------------------------
     # VECTORIZED ENVIRONMENT (Replaces the slow FOR loop)
@@ -379,8 +483,40 @@ def test_by_range(df_result_vector: pd.DataFrame,
     return df_metrics_summary, df_zones_values, df_limits
 
 
+
+def plot_empty_clarke_error_grid(plot_dir: str,
+                                 figure_name: str = 'ceg_empty',
+                                 formats: Sequence[str] = DEFAULT_CEG_FIGURE_FORMATS,
+                                 figure_description: Optional[str] = None) -> list:
+    """
+    Plots the Clarke Error Grid without data: zone boundaries, zone labels and axes.
+
+    The colour bar axes are created and hidden, so the grid has the same size as in the heatmap figures of
+    `clarke_error_grid_as_heatmap` and both can be placed side by side (the saved image is narrower, because the
+    empty colour bar space is cropped).
+
+    Args:
+        plot_dir (str): Directory where the figure is saved (created if missing).
+        figure_name (str): File name of the figure without extension.
+        formats (Sequence[str]): Formats of the figure, among CEG_FIGURE_FORMATS. Defaults to PNG and PDF.
+        figure_description (Optional[str]): Text stored in the metadata of the figure files.
+
+    Returns:
+        list: Paths of the saved files.
+
+    Raises:
+        ValueError: If a format is not in CEG_FIGURE_FORMATS.
+    """
+    formats = _validate_figure_formats(formats)
+    os.makedirs(plot_dir, exist_ok=True)
+
+    fig, ax = plt.subplots()
+    _add_colour_bar_axes(ax).set_axis_off()
+    _draw_zone_grid(ax)
+    return _save_figure(os.path.join(plot_dir, figure_name), formats, figure_description)
+
 # DRY MERGER: A single generic function for plotting any training metric
-def plot_training_metric(hist: keras.callbacks.History, output_path: str, metric_key: str, y_label: str, title: str):
+def plot_training_metric(hist: "keras.callbacks.History", output_path: str, metric_key: str, y_label: str, title: str):
     """
     Plots the training and validation curves of a metric and saves the figure.
 
@@ -472,50 +608,3 @@ def fold_results_aggregation(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFra
         df_report[col] = means[col].map('{:.2f}'.format) + " ± " + stds[col].map('{:.2f}'.format)
 
     return df_flat, df_report.reset_index()
-
-
-if __name__ == "__main__":
-    # # ----- Entry point for testing the functions V1. ------
-    # # In case you want to test with your own data and get only the plot of the CLarke Error Grid, just change the path to the parquet file and make sure it has the correct structure (columns 'y_test' and 'y_predict').
-    # parquet_path = ''
-    # df = pd.read_parquet(parquet_path)
-    # clarke_error_grid_as_heatmap(ref_values=df['y_test'],
-    #                              pred_values=df['y_predict'],
-    #                              figure_name='ceg',
-    #                              plot_dir='test_results',
-    #                              show_plot=True)
-    #
-    # # ----- Entry point for testing the functions V2. ------
-    # # In case you want to test with your own data and want all metrics by range, just change the path to the parquet file and make sure it has the correct structure (columns 'y_test' and 'y_predict').
-    # parquet_path = ''
-    # df = pd.read_parquet(parquet_path)
-    #
-    # # Variable names
-    # show_plot = False
-    # plot_dir = 'test_results'
-    # minimum_sensor_reading = 40
-    # maximum_sensor_reading = 500
-    #
-    # df_metrics_by_range, df_zone_values, df_limits = test_by_range( df_result_vector=df,
-    #                                                                 figure_name='ceg',
-    #                                                                 show_plot=show_plot,
-    #                                                                 plot_dir=plot_dir,
-    #                                                                 minimum_sensor_reading=minimum_sensor_reading,
-    #                                                                 maximum_sensor_reading=maximum_sensor_reading)
-    #
-    # # Save results to CSV
-    # df_metrics_by_range.to_csv(os.path.join(plot_dir, 'performance_by_range.csv'), index=False)
-    # df_zone_values.to_csv(os.path.join(plot_dir, 'ceg_zone_counts.csv'), index=False)
-    # df_limits.to_csv(os.path.join(plot_dir, 'prediction_limits.csv'), index=False)
-
-    # ----- Entry point to create an empty clarke error grid ------
-    # Create empty dataframe with the correct structure to generate an empty Clarke Error Grid.
-    df_empty = pd.DataFrame({'y_test': [0-1], 'y_predict': [-1]})
-    clarke_error_grid_as_heatmap(ref_values=df_empty['y_test'],
-                                    pred_values=df_empty['y_predict'],
-                                    figure_name='ceg_empty',
-                                    plot_dir='test_results',
-                                    show_plot=True,
-                                    minimum_sensor_reading=40,
-                                    maximum_sensor_reading=500)
-    print("Empty Clarke Error Grid generated successfully.")
